@@ -4,6 +4,8 @@ import pandas as pd
 import folium
 import geopandas as gpd
 from branca.element import Element
+from branca.utilities import color_brewer
+import numpy as np
 from folium.plugins import HeatMap 
 
 CAMERAS_FILE = Path("Data/Raw/alpr.geojson")
@@ -81,8 +83,17 @@ def add_basemaps(m):
     ).add_to(m)
  
  
+# Census tract layers: (column, layer name, color scheme, CSS gradient for the legend, shown at start)
+TRACT_LAYERS = [
+    ("median_income", "Median household income", "YlGnBu", "#ffffcc,#41b6c4,#253494", True),
+    ("pct_black", "% Black residents", "Purples", "#f2f0f7,#9e9ac8,#54278f", False),
+    ("pct_white", "% White residents", "Greens", "#edf8e9,#74c476,#006d2c", False),
+    ("pct_hispanic", "% Hispanic residents", "Oranges", "#feedde,#fd8d3c,#a63603", False),
+]
+
+
 def add_tract_layer(m, tracts, column, name, colors, show):
-    folium.Choropleth(
+    layer = folium.Choropleth(
         geo_data=tracts.__geo_interface__,
         data=tracts,
         columns=["GEOID", column],
@@ -96,50 +107,111 @@ def add_tract_layer(m, tracts, column, name, colors, show):
         nan_fill_opacity=0.3,
         name=name,
         show=show,
-    ).add_to(m)
+    )
+    layer.add_to(m)
  
  
-def add_legend_and_stats(m, stats, show_traffic=False):
+def add_legend_and_stats(m, stats, tracts=None, show_traffic=False, map_name=""):
     rows = ""
     for _, r in stats.iterrows():
         pair = f"Pair {r['pair']}" if r["pair"] else "Comparison"
         per = f" · {r['cams_per_10k']}/10k" if "cams_per_10k" in r and pd.notna(r["cams_per_10k"]) else ""
         rows += (
-            f"<tr><td><b>{r['area']}</b><br><span style='color:#aaa'>{pair}</span></td>"
+            f"<tr><td><b>{r['area']}</b><br><span class='muted'>{pair}</span></td>"
             f"<td style='text-align:right'>{r['cameras']}{per}<br>"
-            f"<span style='color:#aaa'>{r['police_cameras']} police · {r['lpr_stops']} hit stops</span></td></tr>"
+            f"<span class='muted'>{r['police_cameras']} police · {r['lpr_stops']} hit stops</span></td></tr>"
         )
  
     traffic_legend = (
-        '<div style="margin-top:6px">Traffic stop density</div>'
-        '<div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#FCCAD5,#E65758,#C92C50,#771D32)"></div>'
+        '<div class="lg-title">Traffic stop density</div>'
+        '<div class="lg-bar" style="background:linear-gradient(90deg,#FCCAD5,#E65758,#C92C50,#771D32)"></div>'
         if show_traffic else ""
     )
 
+    tract_legend = (
+        '<div class="lg-title">Median household income</div>'
+        '<div class="lg-bar" style="background:linear-gradient(90deg,#ffffcc,#41b6c4,#253494)"></div>'
+        '<div class="lg-range"><span>lower</span><span>higher</span></div>'
+    )
+
     html = f"""
-    <div style="position:fixed; bottom:24px; left:12px; z-index:9999; background:rgba(20,20,25,.88);
-                color:#fff; padding:12px 14px; border-radius:8px; font:13px/1.5 Arial, sans-serif; width:230px">
-      <div style="font-weight:bold; font-size:15px; margin-bottom:6px">Legend</div>
-      <div><span style="display:inline-block;width:11px;height:11px;border-radius:50%;
-           background:#f5c542;border:1px solid #333"></span> ALPR camera (DeFlock)</div>
-      <div><span style="display:inline-block;width:11px;height:11px;border-radius:50%;
-           background:#e74c3c;border:1px solid #333"></span> Camera-hit stop (2026)</div>
-      <div style="margin-top:6px">Camera density</div>
-      <div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#fde0c5,#f08a4b,#c0392b)"></div>
+    <style>
+      .map-panel {{
+        position: fixed; z-index: 1000; background: rgba(20,20,25,.88); color: #fff;
+        border-radius: 8px; font: 13px/1.45 Arial, sans-serif; padding: 10px 12px;
+        overflow-y: auto; box-shadow: 0 2px 8px rgba(0,0,0,.4);
+      }}
+      .map-panel summary {{ font-weight: bold; font-size: 15px; cursor: pointer; }}
+      .map-panel[open] summary {{ margin-bottom: 6px; }}
+      #stats-panel {{ top: 10px; left: 54px; width: min(300px, calc(100vw - 130px)); max-height: 45vh; }}
+      #legend-panel {{ bottom: 30px; left: 10px; width: min(270px, calc(100vw - 40px)); max-height: 40vh; }}
+      #stats-panel table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+      #stats-panel td {{ padding: 2px 0; vertical-align: top; }}
+      .muted {{ color: #aaa; }}
+      .dot {{ display: inline-block; width: 11px; height: 11px; border-radius: 50%; border: 1px solid #333; }}
+      .lg-title {{ margin-top: 6px; }}
+      .lg-bar {{ height: 10px; border-radius: 3px; }}
+      .lg-ticks {{ display: flex; justify-content: space-between; color: #ccc; font-size: 10px; margin-top: 1px; }}
+      .lg-range {{ display: flex; justify-content: space-between; color: #aaa; font-size: 11px; }}
+      .leaflet-control-layers {{ max-height: 60vh; overflow-y: auto; }}
+      @media (max-width: 700px) {{
+        .map-panel {{ font-size: 11px; padding: 8px 10px; }}
+        .map-panel summary {{ font-size: 13px; }}
+        #stats-panel {{ max-height: 35vh; }}
+        #legend-panel {{ max-height: 30vh; }}
+        .leaflet-control-layers {{ font-size: 11px; }}
+      }}
+    </style>
+
+    <details id="legend-panel" class="map-panel" open>
+      <summary>Legend</summary>
+      <div><span class="dot" style="background:#f5c542"></span> ALPR camera (DeFlock)</div>
+      <div><span class="dot" style="background:#e74c3c"></span> Camera-hit stop (2026)</div>
+      <div class="lg-title">Camera density</div>
+      <div class="lg-bar" style="background:linear-gradient(90deg,#fde0c5,#f08a4b,#c0392b)"></div>
       {traffic_legend}
-      <div style="margin-top:6px">Median household income</div>
-      <div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#ffffcc,#41b6c4,#253494)"></div>
-      <div style="display:flex;justify-content:space-between;color:#aaa;font-size:11px"><span>lower</span><span>higher</span></div>
-      <div style="margin-top:4px"><span style="display:inline-block;width:18px;border-top:1px solid #fff"></span>
+      {tract_legend}
+      <div style="margin-top:6px"><span style="display:inline-block;width:18px;border-top:1px solid #fff"></span>
            Census tract boundary</div>
-    </div>
-    <div style="position:fixed; top:12px; left:60px; z-index:9999; background:rgba(20,20,25,.88);
-                color:#fff; padding:12px 14px; border-radius:8px; font:12px/1.4 Arial, sans-serif; width:300px">
-      <div style="font-weight:bold; font-size:15px; margin-bottom:6px">Cameras by study area</div>
-      <table style="width:100%; border-collapse:collapse">{rows}</table>
-      <div style="color:#aaa; font-size:10px; margin-top:6px">Cameras: DeFlock (crowdsourced). Income/race: ACS 2020–2024.
+    </details>
+
+    <details id="stats-panel" class="map-panel" open>
+      <summary>Cameras by study area</summary>
+      <table>{rows}</table>
+      <div class="muted" style="font-size:10px; margin-top:6px">Cameras: DeFlock (crowdsourced). Income/race: ACS 2020–2024.
         Hit stops: VA Community Policing data, Jan–Sep 2026.</div>
-    </div>
+    </details>
+
+    <script>
+      // Keep the stats panel and zoom buttons just below the color bars at the top,
+      // and move them again whenever the window is resized
+      function placePanels() {{
+        var bottom = 0;
+        document.querySelectorAll(".leaflet-top.leaflet-right .legend").forEach(function (bar) {{
+          var r = bar.getBoundingClientRect();
+          if (r.height > 0) bottom = Math.max(bottom, r.bottom);
+        }});
+        var top = bottom + 10;
+        var panel = document.getElementById("stats-panel");
+        if (panel) {{
+          panel.style.top = top + "px";
+          panel.style.maxHeight = Math.max(120, window.innerHeight - top - 220) + "px";
+        }}
+        var zoom = document.querySelector(".leaflet-top.leaflet-left");
+        if (zoom) zoom.style.top = (top - 10) + "px";
+      }}
+      window.addEventListener("load", function () {{ setTimeout(placePanels, 300); }});
+      window.addEventListener("resize", placePanels);
+      // On small screens, start with the panels and layer list folded up
+      window.addEventListener("load", function () {{
+        if (window.innerWidth < 700) {{
+          document.querySelectorAll(".map-panel").forEach(function (p) {{ p.removeAttribute("open"); }});
+          document.querySelectorAll(".leaflet-control-layers").forEach(function (c) {{
+            c.classList.remove("leaflet-control-layers-expanded");
+          }});
+        }}
+      }});
+    </script>
     """
     m.get_root().html.add_child(Element(html))
 
@@ -159,17 +231,15 @@ def build_map() -> folium.Map:
     else:
         print(f"Note: {TRACTS_FILE} not found — run get_tracts.py to add the income/race layers")
  
-    m = folium.Map(tiles=None)
+    m = folium.Map(tiles=None, attribution_control=False)  # credits live in the stats panel instead
     # Zoom so all study areas fit on screen
     minx, miny, maxx, maxy = counties.total_bounds
     m.fit_bounds([[miny, minx], [maxy, maxx]], padding=(20, 20))
     add_basemaps(m)
  
     if tracts is not None:
-        add_tract_layer(m, tracts, "median_income", "Median household income", "YlGnBu", True)
-        add_tract_layer(m, tracts, "pct_black", "% Black residents", "Purples", False)
-        add_tract_layer(m, tracts, "pct_white", "% White residents", "Greens", False)
-        add_tract_layer(m, tracts, "pct_hispanic", "% Hispanic residents", "Oranges", False)
+        for column, name, colors, _, show in TRACT_LAYERS:
+            add_tract_layer(m, tracts, column, name, colors, show)
     folium.GeoJson(
         counties,
         name="Study area outlines",
@@ -214,7 +284,7 @@ def build_map() -> folium.Map:
     folium.LayerControl(collapsed=False).add_to(m)
  
     stats = area_stats(counties, cams, stops, tracts)
-    add_legend_and_stats(m, stats, show_traffic=traffic is not None)
+    add_legend_and_stats(m, stats, tracts=tracts, show_traffic=traffic is not None, map_name=m.get_name())
  
     print(stats.to_string(index=False))
     print(f"\n{len(cams)} cameras and {len(mapped)} of {len(stops)} hit stops drawn")
