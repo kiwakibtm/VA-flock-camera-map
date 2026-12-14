@@ -10,7 +10,7 @@ CAMERAS_FILE = Path("Data/Raw/alpr.geojson")
 COUNTIES_FILE = Path("Data/Raw/cb_2024_us_county_500k.shp")
 LPR_FILE = Path("Data/Raw/VA_LPR_DATA.csv")
 TRACTS_FILE = Path("Data/processed/tracts.geojson")
-OUT_MAP = Path("output/alpr_heatmap.html")
+OUT_MAP = Path("docs/index.html")
 TRAFFIC_FILE = Path("Data/Raw/VA_TRAFFIC.csv")
 
 AREAS = {
@@ -99,7 +99,7 @@ def add_tract_layer(m, tracts, column, name, colors, show):
     ).add_to(m)
  
  
-def add_legend_and_stats(m, stats):
+def add_legend_and_stats(m, stats, show_traffic=False):
     rows = ""
     for _, r in stats.iterrows():
         pair = f"Pair {r['pair']}" if r["pair"] else "Comparison"
@@ -110,6 +110,12 @@ def add_legend_and_stats(m, stats):
             f"<span style='color:#aaa'>{r['police_cameras']} police · {r['lpr_stops']} hit stops</span></td></tr>"
         )
  
+    traffic_legend = (
+        '<div style="margin-top:6px">Traffic stop density</div>'
+        '<div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#FCCAD5,#E65758,#C92C50,#771D32)"></div>'
+        if show_traffic else ""
+    )
+
     html = f"""
     <div style="position:fixed; bottom:24px; left:12px; z-index:9999; background:rgba(20,20,25,.88);
                 color:#fff; padding:12px 14px; border-radius:8px; font:13px/1.5 Arial, sans-serif; width:230px">
@@ -120,8 +126,7 @@ def add_legend_and_stats(m, stats):
            background:#e74c3c;border:1px solid #333"></span> Camera-hit stop (2026)</div>
       <div style="margin-top:6px">Camera density</div>
       <div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#fde0c5,#f08a4b,#c0392b)"></div>
-      <div style="margin-top:6px">Traffic crime density</div>
-      <div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#FCCAD5,#E65758,#C92C50,#771D32)"></div>
+      {traffic_legend}
       <div style="margin-top:6px">Median household income</div>
       <div style="height:10px;border-radius:3px;background:linear-gradient(90deg,#ffffcc,#41b6c4,#253494)"></div>
       <div style="display:flex;justify-content:space-between;color:#aaa;font-size:11px"><span>lower</span><span>higher</span></div>
@@ -142,7 +147,11 @@ def build_map() -> folium.Map:
     counties = load_counties()
     cams = load_cameras(counties)
     stops = load_stops(LPR_FILE)
-    traffic = load_stops(TRAFFIC_FILE)
+    traffic = None
+    if TRAFFIC_FILE.exists():
+        traffic = load_stops(TRAFFIC_FILE)
+    else:
+        print(f"Note: {TRAFFIC_FILE} not found — skipping the traffic stop layer")
     tracts = None
     if TRACTS_FILE.exists():
         tracts = gpd.read_file(TRACTS_FILE)
@@ -191,20 +200,21 @@ def build_map() -> folium.Map:
             tooltip=f"{r['Stop Date']}<br>{r['Race']}<br>{r['Action Taken']}",
         ).add_to(stop_layer)
 
-    trafficed = traffic.dropna(subset=["lat", "lon"])
-    HeatMap(
-        trafficed[["lat", "lon"]].values.tolist(),
-        name="Traffic crimes (heat)",
-        radius=22,
-        blur=18,
-        min_opacity=0.25,
-        gradient={0.2: "#FCCAD5", 0.5: "#E65758", 0.8: "#C92C50", 1.0: "#771D32"}
-    ).add_to(m)
+    if traffic is not None:
+        trafficed = traffic.dropna(subset=["lat", "lon"])
+        HeatMap(
+            trafficed[["lat", "lon"]].values.tolist(),
+            name="Traffic stops (heat)",
+            radius=22,
+            blur=18,
+            min_opacity=0.25,
+            gradient={0.2: "#FCCAD5", 0.5: "#E65758", 0.8: "#C92C50", 1.0: "#771D32"}
+        ).add_to(m)
  
     folium.LayerControl(collapsed=False).add_to(m)
  
     stats = area_stats(counties, cams, stops, tracts)
-    add_legend_and_stats(m, stats)
+    add_legend_and_stats(m, stats, show_traffic=traffic is not None)
  
     print(stats.to_string(index=False))
     print(f"\n{len(cams)} cameras and {len(mapped)} of {len(stops)} hit stops drawn")
